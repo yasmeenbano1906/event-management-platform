@@ -28,6 +28,9 @@ const updateSchema = z.object({
     registrationEnd: z.coerce.date().nullable().optional(),
 
     capacity: z.number().int().positive().nullable().optional(),
+
+    status: z.enum(["DRAFT", "PUBLISHED"]).optional(),
+    registrationOpen: z.boolean().optional(),
 });
 
 // GET: Fetch one event
@@ -119,6 +122,28 @@ export async function PATCH(
         }
 
         const changes = validation.data;
+
+        // A landing page must exist before an event can be published.
+        if (changes.status === "PUBLISHED") {
+            const page = await prisma.eventPage.findUnique({
+                where: {
+                    eventId: existingEvent.id,
+                },
+                select: {
+                    id: true,
+                },
+            });
+
+            if (!page) {
+                return NextResponse.json(
+                    {
+                        success: false,
+                        message: "Create the event landing page before publishing.",
+                    },
+                    { status: 400 }
+                );
+            }
+        }
         const mergedData = {
             name: changes.name ?? existingEvent.name,
             description: changes.description ?? existingEvent.description,
@@ -165,7 +190,15 @@ export async function PATCH(
             where: {
                 id: existingEvent.id,
             },
-            data: finalValidation.data,
+            data: {
+                ...finalValidation.data,
+                ...(changes.status !== undefined && {
+                    status: changes.status,
+                }),
+                ...(changes.registrationOpen !== undefined && {
+                    registrationOpen: changes.registrationOpen,
+                }),
+            },
         });
         return NextResponse.json({
             success: true,

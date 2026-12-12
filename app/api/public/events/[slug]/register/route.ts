@@ -3,6 +3,7 @@ import { randomBytes } from "crypto";
 import { Prisma } from "@/../generated/prisma/client";
 import { prisma } from "@/lib/prisma";
 import { publicRegistrationSchema } from "@/validations/public-registration";
+import { sendRegistrationConfirmation } from "@/lib/email";
 
 type RouteContext = {
     params: Promise<{ slug: string }>;
@@ -98,7 +99,10 @@ export async function POST(
             }
         }
         // Validate every configured field.
-        for (const field of fields) {   
+        for (const field of fields) {
+            if (field.label.trim().toLowerCase() === "ticket category") {
+                continue;
+            }
             const value = answers[field.id];
 
             const isEmpty =
@@ -160,19 +164,43 @@ export async function POST(
                         );
                     }
                     break;
-                case "DATE":
-                    if (
-                        typeof value !== "string" ||
-                        !/^\d{4}-\d{2}-\d{2}$/.test(value) ||
-                        Number.isNaN(Date.parse(`${value}T00:00:00`)) ||
-                        new Date(`${value}T00:00:00`).toISOString().slice(0, 10) !== value
-                    ) {
+                case "DATE": {
+                    if (typeof value !== "string") {
                         return NextResponse.json(
                             { success: false, message: `${field.label} must be a valid date.` },
                             { status: 400 }
                         );
                     }
+
+                    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+
+                    if (!match) {
+                        return NextResponse.json(
+                            { success: false, message: `${field.label} must be a valid date.` },
+                            { status: 400 }
+                        );
+                    }
+
+                    const year = Number(match[1]);
+                    const month = Number(match[2]);
+                    const day = Number(match[3]);
+
+                    const date = new Date(Date.UTC(year, month - 1, day));
+
+                    const isValid =
+                        date.getUTCFullYear() === year &&
+                        date.getUTCMonth() === month - 1 &&
+                        date.getUTCDate() === day;
+
+                    if (!isValid) {
+                        return NextResponse.json(
+                            { success: false, message: `${field.label} must be a valid date.` },
+                            { status: 400 }
+                        );
+                    }
+
                     break;
+                }
 
                 case "DROPDOWN":
                 case "RADIO":
@@ -275,11 +303,32 @@ export async function POST(
                 isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
             }
         );
+        let emailSent = false;
+
+        try {
+            await sendRegistrationConfirmation({
+                name: registration.name,
+                email: registration.email,
+                eventName: event.name,
+                eventDate: event.startDate.toLocaleDateString("en-IN", {
+                    dateStyle: "long",
+                    timeZone: "Asia/Kolkata",
+                }),
+                registrationCode: registration.registrationCode,
+                ticketCategory: registration.ticketCategory.name,
+            });
+
+            emailSent = true;
+        } catch (emailError) {
+            console.error("Registration confirmation email failed:", emailError);
+        }
+
         return NextResponse.json(
             {
                 success: true,
                 message: "Registration completed successfully.",
                 registration,
+                emailSent,
             },
             { status: 201 }
         );

@@ -4,10 +4,33 @@ import { randomUUID } from "crypto";
 import { prisma } from "@/lib/prisma";
 import { getCurrentOrganization } from "@/lib/auth";
 import { eventSchema } from "@/validations/event";
+import cloudinary from "@/lib/cloudinary";
+
+async function uploadBanner(file: File): Promise<string> {
+  const buffer = Buffer.from(await file.arrayBuffer());
+
+  return new Promise((resolve, reject) => {
+    cloudinary.uploader
+      .upload_stream(
+        {
+          folder: "eventflow/events",
+          resource_type: "image",
+        },
+        (error, result) => {
+          if (error || !result) {
+            reject(error || new Error("Banner upload failed."));
+            return;
+          }
+
+          resolve(result.secure_url);
+        }
+      )
+      .end(buffer);
+  });
+}
 
 export async function POST(request: NextRequest) {
   try {
-    // Verify organization session
     const organization = await getCurrentOrganization();
 
     if (!organization) {
@@ -16,8 +39,50 @@ export async function POST(request: NextRequest) {
         { status: 401 }
       );
     }
-    // Validate request body
-    const body = await request.json();
+
+    let body: Record<string, unknown>;
+    let bannerFile: File | null = null;
+
+    const contentType = request.headers.get("content-type") || "";
+
+    if (contentType.includes("multipart/form-data")) {
+      const formData = await request.formData();
+
+      body = {
+        name: formData.get("name"),
+        description: formData.get("description"),
+        category: formData.get("category"),
+        startDate: formData.get("startDate"),
+        endDate: formData.get("endDate"),
+        venue: formData.get("venue") || undefined,
+        mode: formData.get("mode"),
+        organizerName: formData.get("organizerName"),
+        contactEmail: formData.get("contactEmail"),
+        contactPhone: formData.get("contactPhone"),
+        registrationStart:
+          formData.get("registrationStart") || undefined,
+        registrationEnd:
+          formData.get("registrationEnd") || undefined,
+        capacity: formData.get("capacity")
+          ? Number(formData.get("capacity"))
+          : null,
+      };
+
+      const banner = formData.get("banner");
+
+      if (banner instanceof File && banner.size > 0) {
+        bannerFile = banner;
+      } else if (banner !== null && typeof banner !== "string") {
+        return NextResponse.json(
+          { success: false, message: "Invalid banner file." },
+          { status: 400 }
+        );
+      }
+    } else {
+      body = await request.json();
+    }
+
+    // Validate event details
     const validation = eventSchema.safeParse(body);
 
     if (!validation.success) {
@@ -31,7 +96,43 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    // Validate banner
+    if (bannerFile) {
+      const allowedTypes = [
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+      ];
+
+      if (!allowedTypes.includes(bannerFile.type)) {
+        return NextResponse.json(
+          {
+            success: false,
+            message: "Banner must be JPG, PNG, or WEBP.",
+          },
+          { status: 400 }
+        );
+      }
+
+      if (bannerFile.size > 5 * 1024 * 1024) {
+        return NextResponse.json(
+          {
+            success: false,
+            message: "Banner size must not exceed 5 MB.",
+          },
+          { status: 400 }
+        );
+      }
+    }
+
     const data = validation.data;
+
+    // Upload banner to Cloudinary
+    let bannerUrl: string | null = null;
+
+    if (bannerFile) {
+      bannerUrl = await uploadBanner(bannerFile);
+    }
 
     // Generate readable, unique slug
     const baseSlug = data.name
@@ -50,7 +151,7 @@ export async function POST(request: NextRequest) {
       ? `${baseSlug}-${randomUUID().slice(0, 8)}`
       : baseSlug;
 
-    // Create event under the logged-in organization
+    // Create event under logged-in organization
     const event = await prisma.event.create({
       data: {
         organizationId: organization.id,
@@ -74,12 +175,14 @@ export async function POST(request: NextRequest) {
         registrationEnd: data.registrationEnd,
 
         capacity: data.capacity ?? null,
+        banner: bannerUrl,
       },
       select: {
         id: true,
         name: true,
         slug: true,
         category: true,
+        banner: true,
         startDate: true,
         endDate: true,
         status: true,
